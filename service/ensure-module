@@ -19,10 +19,6 @@ fi
 if [ "$need_build" = 1 ]; then
     echo "ensure-module: собираю под ядро $K"
     make -C "$SRC" KVER="$K" >/dev/null 2>&1 || { echo "ensure-module: сборка не удалась"; exit 1; }
-    # Собирали от root, объектники остались его — после этого обычная сборка от
-    # своего пользователя падает на правах записи в .omen_tgp_guard.o.cmd.
-    # Возвращаем владельца по исходнику, он под контролем версий.
-    chown -R --reference="$SRC/omen_tgp_guard.c" "$SRC" 2>/dev/null || true
 fi
 
 # Подпись обязательна: Secure Boot включён, режим integrity. Но подписывать надо
@@ -38,6 +34,12 @@ if [ -f /var/lib/shim-signed/mok/MOK.priv ] && \
         /var/lib/shim-signed/mok/MOK.priv /var/lib/shim-signed/mok/MOK.der "$KO" \
         || { echo "ensure-module: подписать не удалось"; exit 1; }
 fi
+
+# Собирали и подписывали от root, файлы остались его — после этого обычная сборка
+# от своего пользователя падает на правах записи в .omen_tgp_guard.o.cmd. Возврат
+# владельца стоит ПОСЛЕ подписи: sign-file переписывает .ko, и сделанный раньше
+# chown на него не подействовал бы. Ориентир — исходник, он под контролем версий.
+chown -R --reference="$SRC/omen_tgp_guard.c" "$SRC" 2>/dev/null || true
 
 insmod "$KO" || { echo "ensure-module: insmod не удался"; exit 1; }
 echo "ensure-module: модуль загружен"
