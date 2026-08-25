@@ -80,9 +80,14 @@
  * 175 Вт работает от батареи без обдува. Автор называет это способным убить
  * ноутбук, и на нашей плате это проверено им, а не предположено.
  *
- * ЧТО У НАС ПРИКРЫВАЕТ. Служба omen-tgp-supervisor.service снимает флаги при
- * остановке: ExecStopPost пишет 0 в /sys/kernel/omen_tgp_guard/armed, а systemd
- * гасит службу до выключения. Это единственная линия обороны на этом пути.
+ * ЧТО ПРИКРЫВАЕТ. Две линии, независимые друг от друга:
+ *
+ *   1. Уведомление о выключении в ядре, register_reboot_notifier() — см.
+ *      guard_reboot_notify() и disarm_for_shutdown(). Работает на poweroff,
+ *      reboot и halt, не зависит ни от systemd, ни от очереди работ, и смотрит
+ *      на флаги в прошивке, а не на guard.armed. Это основная защита.
+ *   2. ExecStopPost службы пишет 0 в armed при её остановке — раньше по времени,
+ *      чем уведомление, и работает даже если уведомление почему-то не встало.
  *
  * ЧЕГО НЕ ПРИКРЫВАЕТ, и это важно не забыть:
  *
@@ -90,15 +95,11 @@
  *     через delayed_work, но на выключении ядро уже сворачивается и очередь
  *     работ может не успеть провернуться. Таймаут 5000 мс — это целая вечность
  *     по меркам shutdown. Считать watchdog защитой от S5 нельзя.
- *   - ExecStopPost заканчивается на `|| true`: если запись не удалась, никто не
- *     узнает, и выключение продолжится.
- *   - Если модуль загружен без службы (руками, для отладки) и взведён через
- *     sysfs, при выключении не снимет флаги ничто вообще.
- *
- * Как закрыть по-настоящему: register_reboot_notifier() со снятием флагов, как
- * сделано у них в 2.0.2. Тогда путь не зависит ни от systemd, ни от очереди
- * работ. Пока не сделано — привычка простая: не оставлять ничего в правых портах
- * (XHC4) перед тем, как закрыть и убрать ноутбук.
+ *   - Аварийные пути уведомления пропускают: kexec, sysrq-b, паника, снятие
+ *     питания кнопкой. Тут не поможет ничто программное.
+ *   - Вторая половина опасности (XHC4) вообще не про модуль: это поведение
+ *     платы. Привычка остаётся прежней — не оставлять ничего в правых портах
+ *     перед тем, как закрыть и убрать ноутбук.
  *
  * Интерфейс в /sys/kernel/omen_tgp_guard/:
  *   heartbeat  (w)  любая запись продлевает срок; подаётся раз в timeout/2
@@ -115,6 +116,8 @@
 #include <linux/module.h>
 #include <linux/delay.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/reboot.h>
 #include <linux/sysfs.h>
 #include <linux/wmi.h>
 #include <linux/workqueue.h>
@@ -143,6 +146,8 @@
  * применяет её не мгновенно и иногда молча игнорирует. */
 #define APPLY_RETRIES		5
 #define APPLY_SETTLE_MS		120
+/* На выключении лучше уложиться в полсекунды, чем добиваться идеала. */
+#define SHUTDOWN_RETRIES	3
 
 struct bios_args {
 	u32 signature;
@@ -208,6 +213,7 @@ static struct {
 	unsigned long last_beat;	/* jiffies, обновляется из sysfs */
 	u64 trips;			/* сколько раз сторож снимал разгон */
 	bool verified;			/* последняя запись подтверждена перечитыванием */
+	bool reboot_nb_registered;
 } guard;
 
 /* --- WMI: только чтение -------------------------------------------------- */
@@ -608,6 +614,73 @@ static int board_is_supported(void)
 	return 0;
 }
 
+/*
+ * Снятие флагов при выключении. Без этого при `poweroff` модуль не выгружается,
+ * guard_exit() не зовётся, и CTGP/DTGP уходят в S5 взведёнными. Прошивка держит
+ * ПРЕДЕЛ, а не последнее показание ваттметра, поэтому «в простое было 6 Вт» ни о
+ * чём не говорит. Вместе с ACPI XHC4, который остаётся под питанием в S5 и
+ * способен удержать неполный soft-off, это даёт 175 Вт на батарее в закрытой
+ * сумке. Разбор — в docs/S5-SAFETY.md.
+ *
+ * Сторожевой таймер здесь не помощник: он работает через delayed_work, а на
+ * выключении очередь работ может уже не провернуться. Служба systemd снимает
+ * флаги своим ExecStopPost, но это путь через пользовательское пространство, и
+ * он исчезает, если модуль загружен руками.
+ *
+ * Смотрим на саму прошивку, а не на guard.armed: опасность создают флаги, а не
+ * наше представление о них. Если модуль считает себя снятым, а флаги стоят,
+ * снимать всё равно надо — ровно этот случай и разбирается при загрузке.
+ */
+static void disarm_for_shutdown(const char *why)
+{
+	struct gpu_power_modes m;
+	int attempt;
+
+	for (attempt = 1; attempt <= SHUTDOWN_RETRIES; attempt++) {
+		if (gpu_modes_read(&m)) {
+			pr_emerg(GUARD_NAME ": флаги не читаются (%s) — состояние S5 неизвестно\n",
+				 why);
+			return;
+		}
+
+		if (!m.ctgp && !m.dtgp) {
+			if (attempt > 1)
+				pr_info(GUARD_NAME ": флаги сняты (%s)\n", why);
+			return;
+		}
+
+		if (attempt == 1)
+			pr_info(GUARD_NAME ": снимаю разгон (%s): ctgp=%u dtgp=%u\n",
+				why, m.ctgp, m.dtgp);
+
+		gpu_modes_write(false, &m);
+		msleep(APPLY_SETTLE_MS);
+	}
+
+	pr_emerg(GUARD_NAME ": флаги НЕ сняты (%s) — разгон может уйти в S5\n", why);
+}
+
+/*
+ * Уведомление вызывается в контексте процесса из блокирующей цепочки, поэтому
+ * спать и брать мьютекс здесь можно. Пользовательское пространство к этому
+ * моменту уже остановлено, так что надзиратель не сможет взвести разгон обратно.
+ * NOTIFY_DONE, а не NOTIFY_OK: мы не претендуем на завершение цепочки.
+ */
+static int guard_reboot_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	mutex_lock(&guard.lock);
+	guard.armed = false;
+	disarm_for_shutdown("выключение");
+	mutex_unlock(&guard.lock);
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block guard_reboot_nb = {
+	.notifier_call = guard_reboot_notify,
+};
+
 static int __init guard_init(void)
 {
 	int ret;
@@ -628,6 +701,18 @@ static int __init guard_init(void)
 		kobject_put(guard.kobj);
 		return ret;
 	}
+
+	/* Регистрируем до того, как что-либо сможет взвести разгон: иначе окно между
+	 * взводом и регистрацией остаётся без защиты от выключения. */
+	ret = register_reboot_notifier(&guard_reboot_nb);
+	if (ret) {
+		pr_err(GUARD_NAME ": уведомление о выключении не зарегистрировано: %d\n",
+		       ret);
+		sysfs_remove_groups(guard.kobj, guard_groups);
+		kobject_put(guard.kobj);
+		return ret;
+	}
+	guard.reboot_nb_registered = true;
 
 	/* Приводим флаги в известное состояние. Если предыдущий сеанс или чужой
 	 * модуль оставил разгон включённым, после нашей загрузки он окажется
@@ -652,17 +737,24 @@ static int __init guard_init(void)
 	schedule_delayed_work(&guard.watchdog,
 			      msecs_to_jiffies(timeout_clamped() / 2));
 
-	pr_info(GUARD_NAME ": загружен, этап 5 — 0x10 + профиль 0x%x + CTGP/DTGP; таймаут %u мс\n",
+	pr_info(GUARD_NAME ": загружен, этап 5 — 0x10 + профиль 0x%x + CTGP/DTGP; таймаут %u мс, снятие при выключении включено\n",
 		thermal_profile, timeout_clamped());
 	return 0;
 }
 
 static void __exit guard_exit(void)
 {
+	if (guard.reboot_nb_registered) {
+		unregister_reboot_notifier(&guard_reboot_nb);
+		guard.reboot_nb_registered = false;
+	}
+
 	cancel_delayed_work_sync(&guard.watchdog);
 
 	mutex_lock(&guard.lock);
-	disarm_locked("выгрузка модуля");
+	guard.armed = false;
+	/* Тем же путём, что и при выключении: смотрим на прошивку, а не на armed. */
+	disarm_for_shutdown("выгрузка модуля");
 	mutex_unlock(&guard.lock);
 
 	sysfs_remove_groups(guard.kobj, guard_groups);

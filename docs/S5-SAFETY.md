@@ -47,10 +47,16 @@ GPU, the battery and the chassis.
 
 ## What protects you here, and what does not
 
-**Covered.** `omen-tgp-supervisor.service` clears the flags when it stops:
-`ExecStopPost` writes `0` to `/sys/kernel/omen_tgp_guard/armed`, and systemd stops
-the service before poweroff. On a normal shutdown of a normal install, this is the
-path that saves you.
+**Covered, two independent layers:**
+
+1. **A reboot notifier in the module.** `register_reboot_notifier()` clears
+   `CTGP`/`DTGP` on poweroff, reboot and halt. It depends on neither systemd nor
+   the work queue, and it decides from the *firmware* flags rather than from the
+   module's own `armed` state — so a module that thinks it is disarmed while the
+   flags are set will still clear them. This is the primary protection; see
+   `disarm_for_shutdown()`.
+2. **`ExecStopPost` in the systemd unit,** which writes `0` to `armed` when the
+   service stops. It runs earlier than the notifier and stays as a backstop.
 
 **Not covered — worth knowing:**
 
@@ -58,19 +64,13 @@ path that saves you.
   `delayed_work`, but during shutdown the kernel is already tearing down and the
   work queue may never run. A 5-second timeout is an eternity at that point. Do
   not count the watchdog as S5 protection.
-- **`ExecStopPost` ends in `|| true`.** If the write fails, nothing reports it and
-  shutdown continues.
-- **A hand-loaded module is unprotected.** `insmod` for debugging, arm through
-  sysfs, then `poweroff`, and nothing clears the flags at all.
+- **Emergency paths skip notifiers:** `kexec`, sysrq-b, a panic, or holding the
+  power button. Nothing in software helps there.
+- **The `XHC4` half is not a software problem at all.** It is board behaviour, and
+  no module can fix it.
 
-## How to close it properly
-
-`register_reboot_notifier()` clearing the flags, the way upstream did in their
-2.0.2. That path depends on neither systemd nor the work queue. Not implemented
-here yet.
-
-Until then, one habit covers the second half: **leave nothing plugged into the
-`XHC4` ports** before you close the lid and pack the machine.
+So one habit still matters: **leave nothing plugged into the `XHC4` ports** before
+you close the lid and pack the machine.
 
 To check which controller a port belongs to:
 

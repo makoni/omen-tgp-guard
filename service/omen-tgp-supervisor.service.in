@@ -13,11 +13,11 @@ ExecStartPre=@PROJECT_DIR@/service/ensure-module
 ExecStart=@PROJECT_DIR@/service/omen-tgp-supervisor
 Restart=always
 RestartSec=5s
-# ЕДИНСТВЕННАЯ защита от взведённого разгона в S5, а не подстраховка: при
-# `poweroff` модуль не выгружается, guard_exit() не зовётся, а сторожевой таймер
-# на выключении может не успеть провернуть очередь работ. Подробности и вторая
-# половина опасности (ACPI XHC4 держит неполный soft-off) — в шапке
-# src/omen_tgp_guard.c, раздел «ОПАСНОСТЬ ПРИ ВЫКЛЮЧЕНИИ (S5)».
+# Вторая линия защиты от взведённого разгона в S5. Основная — уведомление о
+# выключении в самом модуле (register_reboot_notifier), она не зависит от systemd.
+# Эта срабатывает раньше по времени и остаётся страховкой. Сторожевой таймер на
+# выключении не помогает: очередь работ может не успеть провернуться. Разбор — в
+# docs/S5-SAFETY.md и в шапке src/omen_tgp_guard.c.
 ExecStopPost=/bin/sh -c 'echo 0 > /sys/kernel/omen_tgp_guard/armed 2>/dev/null || true'
 
 [Install]

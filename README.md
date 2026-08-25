@@ -62,6 +62,8 @@ Here it is inverted — **userspace measures, the kernel disarms**:
 
 - the module requires a heartbeat; if it goes stale (default 5 s), the kernel
   clears the flags itself;
+- a reboot notifier clears the flags on poweroff, reboot and halt, so the unlock
+  cannot survive into S5 through the normal shutdown path;
 - arming is refused unless a fresh heartbeat is present;
 - the supervisor stops feeding the heartbeat above 92 °C or on battery, and has
   no path to force the unlock;
@@ -83,11 +85,13 @@ still armed, and a USB device on the S5-powered `XHC4` controller can hold the
 machine in an incomplete soft-off with the GPU rail live. Bag the laptop, unplug
 AC, and a 175 W envelope is running on battery with no useful cooling.
 
-The systemd unit clears the flags when it stops, which covers the normal
-shutdown path. That is currently the *only* thing covering it — the watchdog does
-not help here, because at shutdown the work queue may never run. See the header
-of `src/omen_tgp_guard.c`, section «ОПАСНОСТЬ ПРИ ВЫКЛЮЧЕНИИ (S5)», for what is
-and is not protected.
+The module registers a reboot notifier and clears the flags on poweroff, reboot
+and halt, deciding from the firmware state rather than its own — that is the
+primary protection, and it depends on neither systemd nor the work queue. The
+systemd unit clearing the flags when it stops remains as a second layer. The
+watchdog is *not* protection here: at shutdown the work queue may never run.
+Emergency paths that skip notifiers (`kexec`, sysrq-b, a panic) are not covered by
+anything, and the `XHC4` half is board behaviour no module can fix.
 
 ## Do you even need this?
 
