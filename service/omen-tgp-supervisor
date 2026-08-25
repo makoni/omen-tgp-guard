@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+#
+# Надзиратель за снятием лимита мощности GPU. Делает две вещи, и обе про
+# безопасность:
+#
+#   1. подаёт сигнал в /sys/kernel/omen_tgp_guard/heartbeat раз BEAT_SECS;
+#      без него ядро снимает разгон через timeout_ms (по умолчанию 5 с) — это и
+#      есть страховка от того, что надзиратель умрёт;
+#   2. следит за температурой и при TRIP_TEMP ПЕРЕСТАЁТ подавать сигнал, после
+#      чего разгон снимает ядро. Аварийного пути в обход сторожа нет специально:
+#      боевой механизм должен быть один и проверенный.
+#
+# Разгон держится взведённым ПОСТОЯННО, а не по загрузке. Флаги поднимают
+# потолок бюджета, а не потребление: замерено, что в простое со взведёнными
+# флагами карта берёт 8.6 Вт — столько же, сколько с запертым лимитом. Поэтому
+# определять «когда нужно» не требуется, карта решает сама.
+#
+# На батарее разгон снимается: прошивка это и сама делает (в _Q73 есть проверка
+# источника питания PWRS), но полагаться на неявное поведение не стоит.
+set -u
+
+S=/sys/kernel/omen_tgp_guard
+BEAT_SECS=2
+TRIP_TEMP=92          # выше целевой карты (87), чтобы не воевать с её GPU Boost
+WARN_TEMP=87          # целевая карты — просто отметка в журнале
+LOG_EVERY=300         # раз в сколько секунд писать состояние в журнал
+
+log() { echo "omen-tgp-supervisor: $*"; }
+
+[ -d "$S" ] || { log "модуль omen_tgp_guard не загружен, выхожу"; exit 1; }
+
+on_ac() {
+    for f in /sys/class/power_supply/A{C,DP}*/online; do
+        [ -f "$f" ] && { [ "$(cat "$f")" = "1" ] && return 0 || return 1; }
+    done
+    return 0    # источник не определяется — считаем, что сеть
+}
+temp() { nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | tr -d ' '; }
+
+cleanup() { echo 0 > "$S/armed" 2>/dev/null; log "остановлен, разгон снят"; }
+trap cleanup EXIT INT TERM
+
+log "запущен: сигнал каждые ${BEAT_SECS}с, отключение при ${TRIP_TEMP}C"
+
+state=""; hot_since=""; last_log=0
+while :; do
+    now=$(date +%s)
+    t=$(temp)
+
+    if ! on_ac; then
+        want=""; reason="работа от батареи"
+    elif [ -n "$t" ] && [ "$t" -ge "$TRIP_TEMP" ]; then
+        want=""; reason="${t}C >= ${TRIP_TEMP}C"
+    else
+        want=yes; reason=""
+    fi
+
+    if [ -n "$want" ]; then
+        # Сигнал подаём ВСЕГДА, пока условия позволяют: именно его отсутствие и
+        # является для ядра признаком беды.
+        echo 1 > "$S/heartbeat" 2>/dev/null || { log "не могу писать heartbeat, выхожу"; exit 1; }
+        if [ "$(cat $S/armed 2>/dev/null)" != "1" ]; then
+            if echo 1 > "$S/armed" 2>/dev/null; then
+                log "разгон взведён (${t}C)"
+            fi
+        fi
+        [ "$state" = "off" ] && log "условия в норме, возобновляю"
+        state=on
+        if [ -n "$t" ] && [ "$t" -ge "$WARN_TEMP" ]; then
+            [ -z "$hot_since" ] && { hot_since=$now; log "достигнута целевая температура карты: ${t}C"; }
+        else
+            hot_since=""
+        fi
+    else
+        # Сигнал не подаём — ядро снимет разгон само через timeout_ms.
+        [ "$state" != "off" ] && log "прекращаю подавать сигнал: $reason"
+        state=off
+    fi
+
+    if [ $((now - last_log)) -ge "$LOG_EVERY" ]; then
+        log "состояние: $(cat $S/state 2>/dev/null), флаги: $(cat $S/gpu_modes 2>/dev/null), ${t}C"
+        last_log=$now
+    fi
+    sleep "$BEAT_SECS"
+done

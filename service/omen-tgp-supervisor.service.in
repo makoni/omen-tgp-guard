@@ -1,0 +1,24 @@
+[Unit]
+Description=Снятие лимита мощности GPU на HP OMEN MAX 16 (8D87)
+Documentation=file:@PROJECT_DIR@/src/omen_tgp_guard.c
+# nvidia-powerd нужен, чтобы бюджет подхватился; модуль грузим сами в ExecStartPre.
+After=nvidia-powerd.service systemd-modules-load.service
+Wants=nvidia-powerd.service
+
+[Service]
+Type=simple
+# Модуль не в DKMS, поэтому собираем и подписываем при старте: после обновления
+# ядра прежний .ko не загрузится, а так служба сама себя восстановит.
+ExecStartPre=@PROJECT_DIR@/service/ensure-module
+ExecStart=@PROJECT_DIR@/service/omen-tgp-supervisor
+Restart=always
+RestartSec=5s
+# ЕДИНСТВЕННАЯ защита от взведённого разгона в S5, а не подстраховка: при
+# `poweroff` модуль не выгружается, guard_exit() не зовётся, а сторожевой таймер
+# на выключении может не успеть провернуть очередь работ. Подробности и вторая
+# половина опасности (ACPI XHC4 держит неполный soft-off) — в шапке
+# src/omen_tgp_guard.c, раздел «ОПАСНОСТЬ ПРИ ВЫКЛЮЧЕНИИ (S5)».
+ExecStopPost=/bin/sh -c 'echo 0 > /sys/kernel/omen_tgp_guard/armed 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

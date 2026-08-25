@@ -1,0 +1,19 @@
+# Артефакты сборки модуля ядра
+*.ko
+*.o
+*.o.*
+*.mod
+*.mod.c
+*.mod.o
+*.symvers
+*.order
+.*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+Module.markers
+*.dwo
+
+# Локальное
+*.bak-*
+*.log
