@@ -47,16 +47,24 @@ GPU, the battery and the chassis.
 
 ## What protects you here, and what does not
 
-**Covered, two independent layers:**
+**Covered, two layers — in the order they actually run:**
 
-1. **A reboot notifier in the module.** `register_reboot_notifier()` clears
-   `CTGP`/`DTGP` on poweroff, reboot and halt. It depends on neither systemd nor
-   the work queue, and it decides from the *firmware* flags rather than from the
-   module's own `armed` state — so a module that thinks it is disarmed while the
-   flags are set will still clear them. This is the primary protection; see
-   `disarm_for_shutdown()`.
-2. **`ExecStopPost` in the systemd unit,** which writes `0` to `armed` when the
-   service stops. It runs earlier than the notifier and stays as a backstop.
+1. **The service stopping.** The supervisor clears the flags on `SIGTERM` and
+   `ExecStopPost` writes `0` to `armed` after it. This is the layer you can see
+   working: it appears in every shutdown's journal as
+   `остановлен, разгон снят` followed by `Deactivated successfully`. **What
+   matters is that it happens early.** While a trap defect delayed it to the last
+   second before power-down, the flags survived into the next boot every time —
+   see the table below.
+2. **A reboot notifier in the module.** `register_reboot_notifier()` clears
+   `CTGP`/`DTGP` on poweroff, reboot and halt, deciding from the *firmware* flags
+   rather than the module's own `armed` state, so a module that thinks it is
+   disarmed while the flags are set still clears them. See
+   `disarm_for_shutdown()`. Registration is verified and the function is verified
+   (131 ms on module unload), but the chain actually calling it is not observable
+   here, and during the broken week it plainly did not rescue the situation.
+   Treat it as belt-and-braces for the case where no service is running, not as
+   the thing you rely on.
 
 **Not covered — worth knowing:**
 
@@ -69,35 +77,38 @@ GPU, the battery and the chassis.
 - **The `XHC4` half is not a software problem at all.** It is board behaviour, and
   no module can fix it.
 
-## The firmware sets the flags at power-on
+## This was real on this machine, and it is fixed
 
-Measured on 2026-08-25, and it matters for how you read anything here. At
-shutdown the module wrote `CTGP=0 DTGP=0` and read them back as zero — the
-journal shows `флаги применены: ctgp=0 dtgp=0` at 16:21:35. Four minutes later,
-on the next boot, they were `ctgp=1 dtgp=1` again.
+The flags the module reads at load time are the only available evidence of how the
+last shutdown ended. Across every boot the journal still holds:
 
-So the firmware raises these flags by itself when the machine powers on. Two
-consequences:
+| boot | flags at load | preceding shutdown |
+|------|---------------|--------------------|
+| 2026-08-17 19:50 | `ctgp=0 dtgp=0` | unlock did not work yet |
+| 2026-08-21 16:17 | `ctgp=1 dtgp=1` | supervisor SIGKILLed after a 90 s timeout |
+| 2026-08-24 01:02 | `ctgp=1 dtgp=1` | same |
+| 2026-08-25 15:50 | `ctgp=1 dtgp=1` | same |
+| 2026-08-25 16:10 | `ctgp=1 dtgp=1` | same |
+| 2026-08-25 16:25 | `ctgp=1 dtgp=1` | same |
+| 2026-08-25 17:09 | `ctgp=0 dtgp=0` | first shutdown after the trap fix |
 
-- **Flags at boot are not evidence of anything.** They are set on every boot
-  regardless of what happened at shutdown, so you cannot use them to check
-  whether the shutdown path cleared them. The module clears them at load anyway,
-  because an unlock with no watchdog behind it should not stand.
-- **The reboot notifier cannot be verified on this machine.** Its message is
-  emitted from `kernel_restart()`, which runs after `systemd-journald` is already
-  gone — the journal for a boot ends at `Received SIGTERM from PID 1`, with no
-  kernel messages after it. `pstore` only captures panics, and `quiet` on the
-  kernel command line keeps `KERN_INFO` off the console.
+So the unlock **did** survive into the next power-on, on every shutdown for a
+week. The cause was a defect in the supervisor: `trap cleanup EXIT INT TERM` does
+not make bash exit on `SIGTERM`, so the service kept running, re-armed itself two
+seconds after the stop request, and systemd killed it 90 seconds later. The flags
+were only cleared in the last second before the machine went down. With the trap
+fixed they are cleared at the start of shutdown instead, and the ones are gone.
 
-  What *is* verified: registration succeeds (the module refuses to load
-  otherwise), and the same `disarm_for_shutdown()` function clears real firmware
-  flags in 131 ms when called from module unload. What is not: that the reboot
-  chain actually calls us. If you want certainty, `netconsole` to another machine
-  on the LAN is the standard way to capture kernel messages that late.
+What is *not* established: why writing zero one second before the end did not
+stick. The journal shows `флаги применены: ctgp=0 dtgp=0` with a confirming
+read-back, so the firmware did accept the zero. A plausible guess is that
+`nvidia-powerd` is still alive at that point and renegotiates the budget — but it
+is a guess, not a finding.
 
-  Meanwhile the systemd path *is* visible in every shutdown's journal
-  (`разгон снят (запрошено через sysfs)`), so the everyday case is covered by a
-  mechanism you can actually watch.
+An earlier version of this document claimed the firmware raises these flags at
+every power-on. That was wrong: it was inferred from three boots that all happened
+to follow a broken shutdown. Boot-time flags *are* meaningful — ones there mean
+the unlock survived, and are worth investigating.
 
 So one habit still matters: **leave nothing plugged into the `XHC4` ports** before
 you close the lid and pack the machine.

@@ -62,9 +62,11 @@ Here it is inverted — **userspace measures, the kernel disarms**:
 
 - the module requires a heartbeat; if it goes stale (default 5 s), the kernel
   clears the flags itself;
-- a reboot notifier clears the flags on poweroff, reboot and halt, so the unlock
-  is not left armed on the way into S5 (registration is verified; the chain
-  actually firing is not observable on this machine — see docs/S5-SAFETY.md);
+- the flags are cleared early in shutdown, when the service stops, so the unlock
+  is not left armed on the way into S5 — a delay here let it survive into the next
+  boot for a week, see docs/S5-SAFETY.md;
+- a reboot notifier in the module clears them too, as belt-and-braces for a
+  hand-loaded module with no service running;
 - arming is refused unless a fresh heartbeat is present;
 - the supervisor stops feeding the heartbeat above 92 °C or on battery, and has
   no path to force the unlock;
