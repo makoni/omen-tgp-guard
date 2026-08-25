@@ -38,7 +38,15 @@ on_ac() {
 temp() { nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | tr -d ' '; }
 
 cleanup() { echo 0 > "$S/armed" 2>/dev/null; log "остановлен, разгон снят"; }
-trap cleanup EXIT INT TERM
+# EXIT и сигналы разведены НАМЕРЕННО. При `trap cleanup EXIT INT TERM` по SIGTERM
+# bash выполняет обработчик и ПРОДОЛЖАЕТ цикл — проверено отдельным опытом. То
+# есть служба не останавливалась: уборка снимала разгон, а следующая итерация
+# через две секунды взводила его заново, systemd ждал полный DefaultTimeoutStopSec
+# и добивал SIGKILL. В журналах это видно как снятие, немедленный взвод и второе
+# снятие ровно 90 секунд спустя — на каждом выключении. Теперь по сигналу выходим,
+# а уборку делает ловушка EXIT.
+trap cleanup EXIT
+trap 'exit 0' INT TERM
 
 log "запущен: сигнал каждые ${BEAT_SECS}с, отключение при ${TRIP_TEMP}C"
 
