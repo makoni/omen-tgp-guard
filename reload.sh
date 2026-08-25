@@ -10,6 +10,10 @@ make KVER="$K" >/dev/null
     omen_tgp_guard.ko
 rmmod omen_tgp_guard 2>/dev/null || true
 insmod omen_tgp_guard.ko
+
+# Сборка шла от root, и объектники остались его. После этого обычная сборка от
+# своего пользователя падает на правах — возвращаем владельца по исходнику.
+chown -R --reference=omen_tgp_guard.c . 2>/dev/null || true
 echo "  модуль перезагружен"
 echo "  state:     $(cat /sys/kernel/omen_tgp_guard/state)"
 echo "  gpu_modes: $(cat /sys/kernel/omen_tgp_guard/gpu_modes 2>&1)"
