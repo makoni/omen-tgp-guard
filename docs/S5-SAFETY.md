@@ -69,6 +69,36 @@ GPU, the battery and the chassis.
 - **The `XHC4` half is not a software problem at all.** It is board behaviour, and
   no module can fix it.
 
+## The firmware sets the flags at power-on
+
+Measured on 2026-08-25, and it matters for how you read anything here. At
+shutdown the module wrote `CTGP=0 DTGP=0` and read them back as zero — the
+journal shows `флаги применены: ctgp=0 dtgp=0` at 16:21:35. Four minutes later,
+on the next boot, they were `ctgp=1 dtgp=1` again.
+
+So the firmware raises these flags by itself when the machine powers on. Two
+consequences:
+
+- **Flags at boot are not evidence of anything.** They are set on every boot
+  regardless of what happened at shutdown, so you cannot use them to check
+  whether the shutdown path cleared them. The module clears them at load anyway,
+  because an unlock with no watchdog behind it should not stand.
+- **The reboot notifier cannot be verified on this machine.** Its message is
+  emitted from `kernel_restart()`, which runs after `systemd-journald` is already
+  gone — the journal for a boot ends at `Received SIGTERM from PID 1`, with no
+  kernel messages after it. `pstore` only captures panics, and `quiet` on the
+  kernel command line keeps `KERN_INFO` off the console.
+
+  What *is* verified: registration succeeds (the module refuses to load
+  otherwise), and the same `disarm_for_shutdown()` function clears real firmware
+  flags in 131 ms when called from module unload. What is not: that the reboot
+  chain actually calls us. If you want certainty, `netconsole` to another machine
+  on the LAN is the standard way to capture kernel messages that late.
+
+  Meanwhile the systemd path *is* visible in every shutdown's journal
+  (`разгон снят (запрошено через sysfs)`), so the everyday case is covered by a
+  mechanism you can actually watch.
+
 So one habit still matters: **leave nothing plugged into the `XHC4` ports** before
 you close the lid and pack the machine.
 
