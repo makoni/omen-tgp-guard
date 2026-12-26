@@ -35,7 +35,17 @@ on_ac() {
     done
     return 0    # источник не определяется — считаем, что сеть
 }
-temp() { nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | tr -d ' '; }
+# Температура GPU в целых градусах — или ПУСТО, если её не удалось прочитать.
+# nvidia-smi при сбое пишет текст ошибки в stdout, а не в stderr: после
+# обновления драйвера без перезагрузки отсюда приходило
+#   "FailedtoinitializeNVML:Driver/libraryversionmismatch..."
+# и сравнение -ge с этим текстом молча считалось ложным, то есть «не горячо».
+# Поэтому принимаем только целое число, всё прочее превращаем в пустоту.
+temp() {
+    local v
+    v=$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
+    [[ "$v" =~ ^[0-9]+$ ]] && echo "$v"
+}
 
 cleanup() { echo 0 > "$S/armed" 2>/dev/null; log "остановлен, разгон снят"; }
 # EXIT и сигналы разведены НАМЕРЕННО. При `trap cleanup EXIT INT TERM` по SIGTERM
@@ -66,7 +76,14 @@ while :; do
 
     if ! on_ac; then
         want=""; reason="работа от батареи"
-    elif [ -n "$t" ] && [ "$t" -ge "$TRIP_TEMP" ]; then
+    elif [ -z "$t" ]; then
+        # Температура неизвестна -> разгон не держим (отказ в безопасную сторону).
+        # Прежде здесь было наоборот: пустое или нечисловое значение проходило как
+        # «не горячо», и 175 Вт оставались без тепловой защиты. Одиночный сбой
+        # чтения разгон не снимет: сигнал раз в BEAT_SECS=2 с, а ядро ждёт
+        # timeout_ms=5000, то есть снимает только после двух пропусков подряд.
+        want=""; reason="температура GPU недоступна (nvidia-smi/NVML)"
+    elif [ "$t" -ge "$TRIP_TEMP" ]; then
         want=""; reason="${t}C >= ${TRIP_TEMP}C"
     else
         want=yes; reason=""
